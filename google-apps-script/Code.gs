@@ -41,7 +41,7 @@ function doPost(e) {
         result = {
           message: 'Google Apps Script QR·응답 서버에 연결되었습니다.',
           build: CONFIG_.build,
-          capabilities: ['saveTaskDraft', 'listSavedTasks', 'loadSavedTask', 'publishTask', 'lookupTask', 'verifyStudent', 'submitResponse', 'getTaskResponses', 'saveGrade']
+          capabilities: ['saveTaskDraft', 'listSavedTasks', 'loadSavedTask', 'publishTask', 'getTaskState', 'setTaskState', 'lookupTask', 'verifyStudent', 'submitResponse', 'getTaskResponses', 'saveGrade']
         };
         break;
       case 'testAi':
@@ -67,6 +67,12 @@ function doPost(e) {
         break;
       case 'publishTask':
         result = publishTask_(request.task);
+        break;
+      case 'getTaskState':
+        result = getTaskState_(request.taskId);
+        break;
+      case 'setTaskState':
+        result = setTaskState_(request.taskId, request.adminToken, request.command);
         break;
       case 'lookupTask':
         result = lookupTask_(request.taskId);
@@ -262,9 +268,10 @@ function publishTask_(task) {
     recoveryCode = Utilities.getUuid().replace(/-/g, '').slice(0, 12).toUpperCase();
     recoveryHash = hashRecoveryCode_(recoveryCode);
   }
+  const state = normalizeTaskState_(prior[11], prior[12]);
   const values = [task.taskId, task.adminToken, classId, String(task.class.name || ''),
     JSON.stringify(task.assignment), JSON.stringify(students), JSON.stringify(task.codes), new Date(),
-    'published', recoveryHash, new Date()];
+    'published', recoveryHash, new Date(), state.status, JSON.stringify(state.intervals)];
   if (existingIndex > 0) sheet.getRange(existingIndex + 1, 1, 1, values.length).setValues([values]);
   else sheet.appendRow(values);
   return { published: true, taskId: task.taskId, className: String(task.class.name || ''), studentCount: students.length, recoveryCode: recoveryCode };
@@ -294,9 +301,10 @@ function saveTaskDraft_(task) {
   const classId = String(task.class.id || '');
   const students = Array.isArray(task.class.students) ? task.class.students : [];
   const codes = task.codes || {};
+  const state = normalizeTaskState_(prior[11], prior[12]);
   const values = [String(task.taskId), adminToken, classId, String(task.class.name || ''),
     JSON.stringify(task.assignment), JSON.stringify(students), JSON.stringify(codes),
-    prior[7] || '', String(prior[8] || 'draft'), recoveryHash, new Date()];
+    prior[7] || '', String(prior[8] || 'draft'), recoveryHash, new Date(), state.status, JSON.stringify(state.intervals)];
   if (index > 0) sheet.getRange(index + 1, 1, 1, values.length).setValues([values]);
   else sheet.appendRow(values);
   return { saved: true, taskId: String(task.taskId), adminToken: adminToken, published: String(prior[8] || 'draft') === 'published',
@@ -345,7 +353,7 @@ function updateTaskAdminToken_(taskId, adminToken) {
 function ensureTaskSheet_(spreadsheet) {
   if (!spreadsheet) throw new Error('이 Apps Script를 대상 Google Sheet에 연결해 주세요.');
   let sheet = spreadsheet.getSheetByName(CONFIG_.publishedTaskSheet);
-  const headers = ['과제 ID', '관리자 토큰', '반 ID', '반 이름', '과제 JSON', '명단 JSON', '코드 JSON', '게시 시각', '상태', '복구 코드 해시', '최근 저장'];
+  const headers = ['과제 ID', '관리자 토큰', '반 ID', '반 이름', '과제 JSON', '명단 JSON', '코드 JSON', '게시 시각', '게시 상태', '복구 코드 해시', '최근 저장', '수업 진행 상태', '진행 회차(JSON)'];
   if (!sheet) sheet = spreadsheet.insertSheet(CONFIG_.publishedTaskSheet);
   if (sheet.getLastRow() === 0) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
@@ -354,6 +362,86 @@ function ensureTaskSheet_(spreadsheet) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
   }
   return sheet;
+}
+
+function normalizeTaskState_(status, intervalsJson) {
+  const allowed = ['ready', 'running', 'paused', 'ended'];
+  let intervals = [];
+  try { intervals = JSON.parse(String(intervalsJson || '[]')); } catch (_) { intervals = []; }
+  if (!Array.isArray(intervals)) intervals = [];
+  return { status: allowed.includes(String(status)) ? String(status) : 'ready', intervals: intervals };
+}
+
+function getTaskState_(taskId) {
+  const record = findTask_(taskId);
+  if (!record) throw new Error('게시된 과제를 찾지 못했습니다.');
+  const now = Date.now();
+  const intervals = record.taskState.intervals || [];
+  const elapsedMs = intervals.reduce((sum, interval) => {
+    const start = Number(interval.start || 0);
+    const end = interval.end == null && record.taskState.status === 'running' ? now : Number(interval.end || start);
+    return sum + Math.max(0, end - start);
+  }, 0);
+  return { taskId: String(taskId), status: record.taskState.status,
+    intervals: intervals, elapsedSeconds: Math.floor(elapsedMs / 1000), serverNow: now };
+}
+
+function setTaskState_(taskId, adminToken, command) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const record = findTask_(taskId);
+    if (!record || !constantTimeEqual_(record.adminToken, String(adminToken || ''))) {
+      throw new Error('과제 진행 상태를 바꿀 교사 권한을 확인할 수 없습니다. 과제를 다시 불러와 주세요.');
+    }
+    if (record.status !== 'published') throw new Error('학생에게 게시된 과제만 시작하거나 일시정지할 수 있습니다. 먼저 QR 게시를 해 주세요.');
+    const state = record.taskState;
+    const now = Date.now();
+    const intervals = state.intervals || [];
+    if (command === 'start') {
+      if (state.status === 'ended') throw new Error('종료된 과제는 다시 시작할 수 없습니다. 새 과제를 만들어 다시 게시해 주세요.');
+      if (state.status !== 'running') {
+        intervals.push({ start: now, end: null });
+        state.status = 'running';
+      }
+    } else if (command === 'pause') {
+      if (state.status !== 'running') throw new Error('진행 중인 과제만 일시정지할 수 있습니다.');
+      closeOpenInterval_(intervals, now);
+      state.status = 'paused';
+    } else if (command === 'end') {
+      if (!['running', 'paused'].includes(state.status)) throw new Error('시작한 과제만 종료할 수 있습니다.');
+      closeOpenInterval_(intervals, now);
+      state.status = 'ended';
+    } else {
+      throw new Error('지원하지 않는 과제 진행 명령입니다.');
+    }
+    saveTaskStateToSheet_(taskId, state);
+    return getTaskState_(taskId);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function closeOpenInterval_(intervals, endTime) {
+  for (let i = intervals.length - 1; i >= 0; i--) {
+    if (intervals[i].end == null) {
+      intervals[i].end = Math.max(Number(intervals[i].start || endTime), endTime);
+      return;
+    }
+  }
+}
+
+function saveTaskStateToSheet_(taskId, state) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG_.publishedTaskSheet);
+  if (!sheet) throw new Error('과제 게시 시트를 찾지 못했습니다.');
+  const rows = sheet.getDataRange().getValues();
+  for (let i = rows.length - 1; i >= 1; i--) {
+    if (String(rows[i][0]) !== String(taskId)) continue;
+    sheet.getRange(i + 1, 12, 1, 2).setValues([[state.status, JSON.stringify(state.intervals)]]);
+    sheet.getRange(i + 1, 11).setValue(new Date());
+    return;
+  }
+  throw new Error('과제 게시 정보를 찾지 못했습니다.');
 }
 
 function normalizeRecoveryCode_(code) {
@@ -372,7 +460,8 @@ function safeParse_(value, fallback) {
 function lookupTask_(taskId) {
   const record = findTask_(taskId);
   if (!record) throw new Error('게시된 과제를 찾지 못했습니다. 선생님이 QR을 새로 게시했는지 확인해 주세요.');
-  return { taskId: record.taskId, classId: record.classId, className: record.className, assignment: record.assignment };
+  const state = getTaskState_(taskId);
+  return { taskId: record.taskId, classId: record.classId, className: record.className, assignment: record.assignment, taskState: state };
 }
 
 function verifyStudent_(taskId, code) {
@@ -491,7 +580,8 @@ function findTask_(taskId) {
       taskId: String(rows[i][0]), adminToken: String(rows[i][1]), classId: String(rows[i][2]),
       className: String(rows[i][3]), assignment: JSON.parse(String(rows[i][4] || '{}')),
       students: JSON.parse(String(rows[i][5] || '[]')), codes: JSON.parse(String(rows[i][6] || '{}')),
-      status: String(rows[i][8] || 'published'), recoveryHash: String(rows[i][9] || '')
+      status: String(rows[i][8] || 'published'), recoveryHash: String(rows[i][9] || ''),
+      taskState: normalizeTaskState_(rows[i][11], rows[i][12])
     };
   }
   return null;
